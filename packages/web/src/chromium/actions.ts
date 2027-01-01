@@ -208,7 +208,7 @@ function act(step: Step, action: LocatorAction): Promise<void> {
       return scrollIntoView(step);
     case 'fill':
     case 'clear':
-      return fill(step, action.kind === 'fill' ? action.value : '');
+      return action.kind === 'fill' ? fill(step, action.value, action.sensitive) : fill(step, '', false);
     case 'check':
     case 'uncheck':
       return setChecked(step, action.kind === 'check');
@@ -380,22 +380,23 @@ async function scrollIntoView(step: Step): Promise<void> {
   });
 }
 
-async function fill(label: Step, value: string): Promise<void> {
+async function fill(label: Step, value: string, sensitive: boolean): Promise<void> {
   const step = await waitFillable(label);
   const { budget, page } = step;
   const inSubframe = step.frameId !== page.mainFrame;
   const first = !budget.sent;
-  const outcome = await sendFocusOp(step, 'fillValue', value);
+  const outcome = await sendFocusOp(step, 'fillValue', value, sensitive);
   if (outcome.kind === 'set') {
     if (!outcome.result.ok) throw notActionable(outcome.result.reason);
     return;
   }
   if (outcome.kind === 'lostFocus') throw lostFocus();
-  if (outcome.kind === 'replaced') await selectFocusedText(budget, page);
+  if (outcome.kind === 'replaced' && !outcome.passwordOnly) await selectFocusedText(budget, page);
   if (inSubframe) {
     const ancestor = await page.checkFrameAncestors(step.frameId);
     if (!ancestor.ok) throw notActionable(`the element cannot take the action: ${ancestor.reason}`);
   }
+  if (outcome.kind === 'replaced' && outcome.passwordOnly) return setFocusedPassword(budget, page, value);
   if (outcome.kind === 'applySet') {
     const committed = await sendOp(budget, step, 'commitSetValue', outcome.value);
     if (committed === 'replaced') throw replacedOnFocus(budget, first);
@@ -412,6 +413,16 @@ async function selectFocusedText(budget: CallBudget, page: CdpPage): Promise<voi
   const focused = await requireEditableFocus(page, objectGroup, true);
   try {
     if (!(await sendOp(budget, { page, frameId: focused.frameId, objectId: focused.objectId }, 'selectAll'))) throw lostFocus();
+  } finally {
+    page.releaseGroup(focused.frameId, objectGroup);
+  }
+}
+
+async function setFocusedPassword(budget: CallBudget, page: CdpPage, value: string): Promise<void> {
+  const objectGroup = newObjectGroup();
+  const focused = await requireEditableFocus(page, objectGroup, true);
+  try {
+    if (!(await sendOp(budget, { page, frameId: focused.frameId, objectId: focused.objectId }, 'setPassword', value))) throw notActionable('the app replaced the password field as it took focus, and the field that then had focus was not a password field, so the secret was not typed');
   } finally {
     page.releaseGroup(focused.frameId, objectGroup);
   }
