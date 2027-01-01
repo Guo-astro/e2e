@@ -56,6 +56,9 @@ const COMES_TO_FRONT: Duration = Duration::from_secs(5);
 const FRONT_TAKEN: Duration = Duration::from_secs(2);
 const FRONT_LOOK: Duration = Duration::from_millis(100);
 
+/// How long another app holds the front of one that started before that one is asked forward.
+const FRONT_LOST: Duration = Duration::from_millis(400);
+
 /// How long an emulator's GPS takes to start once location is on. It drops a place that comes earlier.
 const GPS_STARTS: Duration = Duration::from_millis(250);
 
@@ -186,15 +189,15 @@ impl AndroidSession {
                 .with_hint("relaunch the app"));
         }
         let starts = ended.is_some() || bundle_id.is_some_and(|package| link.is_some() && self.is_gone(package, call));
-        let started = self.start(&command, bundle_id.filter(|_| link.is_none()), call).and_then(|answer| {
+        let started = self.start(&command, bundle_id.filter(|_| link.is_none()), call).and_then(|(answer, reclaimed)| {
             let started = started_package(&answer).map_err(|reason| said(call, "Android did not open the app", &reason))?;
             let package = bundle_id.or(started).map(str::to_owned);
-            package.ok_or_else(|| said(call, "Android did not name the app it opened", &answer).delivered())
+            package.map(|package| (package, reclaimed)).ok_or_else(|| said(call, "Android did not name the app it opened", &answer).delivered())
         });
-        let package = started.map_err(|failure| if ended.is_some() { failure.delivered() } else { failure })?;
+        let (package, reclaimed) = started.map_err(|failure| if ended.is_some() { failure.delivered() } else { failure })?;
         // A link may leave an app that already ran for another one.
         if params.url.is_none() || starts {
-            let front = self.wait_for_front(&package, call).map_err(DriverFailure::delivered)?;
+            let front = self.wait_for_front(&package, link.is_none() && !reclaimed, call).map_err(DriverFailure::delivered)?;
             self.opened = Some(package);
             return Ok(front);
         }
@@ -203,13 +206,13 @@ impl AndroidSession {
         Ok(front.unwrap_or(ForegroundAppInfo { bundle_id: package, name: None, pid: None }))
     }
 
-    /// Runs the command that starts the app, and gives what Android said. With `-W` it says nothing until the app drew, which
-    /// never comes when another app takes the front back right after the start. Settings does: it opens the page of an app
-    /// through a screen that starts the real one a quarter of a second later, over whatever came to the front meanwhile. The
-    /// app is then asked forward once more, without the wait. A link has no `package` to hold in front: the app may hand it to
-    /// another one, which is then where the link went.
-    fn start(&mut self, command: &[&str], package: Option<&str>, call: &Call) -> Outcome<String> {
-        let Some(package) = package else { return self.device.cmd(command, call) };
+    /// Runs the command that starts the app, and gives what Android said along with whether it already reclaimed the front.
+    /// With `-W` it says nothing until the app drew, which never comes when another app takes the front back right after the
+    /// start. Settings does: it opens the page of an app through a screen that starts the real one a quarter of a second later,
+    /// over whatever came to the front meanwhile. The app is then asked forward once more, without the wait. A link has no
+    /// `package` to hold in front: the app may hand it to another one, which is then where the link went.
+    fn start(&mut self, command: &[&str], package: Option<&str>, call: &Call) -> Outcome<(String, bool)> {
+        let Some(package) = package else { return Ok((self.device.cmd(command, call)?, false)) };
         let (agent, mut away) = (&mut self.agent, None::<Instant>);
         let answer = self.device.cmd_while(command, FRONT_LOOK, call, || {
             let front = Reader::new(&agent.request(Operation::Foreground, &Arguments::default(), call)?).foreground()?.package;
@@ -218,19 +221,37 @@ impl AndroidSession {
             Ok(away.is_none_or(|since| since.elapsed() < FRONT_TAKEN))
         })?;
         if let Some(answer) = answer {
-            return Ok(answer);
+            return Ok((answer, false));
         }
-        let (category, component) = self.launcher_of(package, call).map_err(DriverFailure::delivered)?;
+        // The first start was sent, so the app may be open whatever becomes of this one.
+        Ok((self.ask_forward(package, call).map_err(DriverFailure::delivered)?, true))
+    }
+
+    /// Brings the app that runs to the front as a launcher does, and gives what Android said.
+    fn ask_forward(&mut self, package: &str, call: &Call) -> Outcome<String> {
+        let (category, component) = self.launcher_of(package, call)?;
         let forward = ["activity", "start-activity", "-a", "android.intent.action.MAIN", "-c", category, "-f", AS_LAUNCHER, "-n", &component];
-        let answer = self.device.cmd(&forward, call).map_err(DriverFailure::delivered)?;
-        // The first start was sent, so the app may be open whatever Android says of this one.
-        started_package(&answer).map_err(|reason| said(call, "Android did not open the app", &reason).delivered())?;
+        let answer = self.device.cmd(&forward, call)?;
+        started_package(&answer).map_err(|reason| said(call, "Android did not open the app", &reason))?;
         Ok(answer)
     }
 
-    /// Waits until the app is in front, or under a prompt of the system.
-    fn wait_for_front(&mut self, package: &str, call: &Call) -> Outcome<ForegroundAppInfo> {
-        let mut other = None;
+    /// Whether the app runs and has a screen to bring back for the active user. The process of one that closed its last screen
+    /// stays for a while, and asking that one forward would start it anew.
+    fn has_screen(&mut self, package: &str, call: &Call) -> Outcome<bool> {
+        let user = self.user(call)?;
+        let tasks = self.device.shell(&format!("pidof {} >/dev/null && cmd activity stack list", quote(package)), call)?.text();
+        let component = format!(": {package}/");
+        Ok(tasks.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("taskId=") && trimmed.contains(&component) && task_matches_user(trimmed, &user)
+        }))
+    }
+
+    /// Waits until the app is in front, or under a prompt of the system. Settings resumes when the app over it is ended, and
+    /// may open its next page after Android said that the app started. `reclaims` asks the app forward once when that happens.
+    fn wait_for_front(&mut self, package: &str, mut reclaims: bool, call: &Call) -> Outcome<ForegroundAppInfo> {
+        let (mut other, mut lost) = (None, None::<Instant>);
         let front = call.until(COMES_TO_FRONT, POLL, || {
             let front = self.foreground(call)?;
             // Android names a crashed app as the one in front when a screen from before is left under the crash dialog.
@@ -242,6 +263,14 @@ impl AndroidSession {
                 Some(shown) if shown == package => Some(ForegroundAppInfo { bundle_id: shown, name: front.label, pid: front.pid }),
                 Some(shown) if PROMPTS.contains(&shown.as_str()) => Some(ForegroundAppInfo { bundle_id: package.to_owned(), name: None, pid: None }),
                 shown => {
+                    let taken = shown.is_some() && !front.is_home;
+                    lost = lost.filter(|_| taken).or_else(|| taken.then(Instant::now));
+                    if reclaims && lost.is_some_and(|since| since.elapsed() >= FRONT_LOST) {
+                        reclaims = false;
+                        if self.has_screen(package, call)? {
+                            self.ask_forward(package, call)?;
+                        }
+                    }
                     other = shown;
                     None
                 }
@@ -1086,6 +1115,12 @@ fn denied_for_good<'a>(dump: &'a str, user: &str) -> impl Iterator<Item = &'a st
         let (permission, state) = line.split_once(": granted=")?;
         (is_theirs && state.contains("USER_FIXED")).then_some(permission)
     })
+}
+
+/// Matches a `cmd activity stack list` task line to `user` whenever Android prints a `userId=` field on it.
+fn task_matches_user(line: &str, user: &str) -> bool {
+    let Some((_, rest)) = line.split_once("userId=") else { return true };
+    rest.split(|c: char| !c.is_ascii_digit()).next() == Some(user)
 }
 
 /// A system service's command says what went wrong in words alone.
