@@ -85,6 +85,7 @@ export interface RunUnitsOptions {
   readonly maxFailures?: number;
   readonly timeLimit?: TimeLimit;
   readonly interruptGraceMs: number;
+  readonly interruptedCleanupMs: number;
   readonly interruptSignal: AbortSignal;
   readonly externalInterruptSignal?: AbortSignal | undefined;
   readonly forceSignal: AbortSignal;
@@ -174,7 +175,9 @@ class SchedulerWorker {
   brokeProtocol = false;
   hung: WatchedAttempt | undefined;
   private killTimer: NodeJS.Timeout | undefined;
-  private unitGrace = false;
+  private killAt = 0;
+  private killLimit: 'unit' | 'shutdown' | 'force' | undefined;
+  private interruptedUntil: number | undefined;
   private watched: WatchedAttempt | undefined;
   private watchTimer: NodeJS.Timeout | undefined;
   private awaitingPong = false;
@@ -226,33 +229,46 @@ class SchedulerWorker {
 
   shutdown(graceMs: number, preserveResources: boolean): void {
     this.runner.send({ type: 'shutdown', ...(preserveResources ? { preserveResources: true } : {}) });
-    this.killAfter(graceMs);
+    const cleanupLeftMs = Math.max(0, (this.interruptedUntil ?? 0) - performance.now());
+    this.killAfter(graceMs + cleanupLeftMs, 'shutdown');
+  }
+
+  interrupt(skip: SkipInfo | undefined, cleanupMs: number): void {
+    this.runner.send({ type: 'interrupt', ...(skip === undefined ? {} : { skip }) });
+    if (this.interruptedUntil !== undefined) return;
+    this.interruptedUntil = performance.now() + cleanupMs;
+    if (this.killLimit !== 'shutdown') return;
+    const leftMs = this.killAt - performance.now();
+    this.clearKillTimer();
+    this.killAfter(leftMs + cleanupMs, 'shutdown');
   }
 
   terminate(graceMs: number): void {
     this.terminated = true;
     this.runner.send({ type: 'terminate' });
+    const leftMs = this.killLimit === 'shutdown' ? this.killAt - performance.now() : Number.POSITIVE_INFINITY;
     this.clearKillTimer();
-    this.killAfter(graceMs);
+    this.killAfter(Math.min(graceMs, leftMs), 'force');
   }
 
-  private killAfter(graceMs: number): void {
+  private killAfter(graceMs: number, limit: 'unit' | 'shutdown' | 'force'): void {
     if (this.killTimer !== undefined || !this.runner.alive) return;
+    const delayMs = Math.min(graceMs, MAX_TIMER_MS);
+    this.killLimit = limit;
+    this.killAt = performance.now() + delayMs;
     this.killTimer = setTimeout(() => {
       this.killed = true;
       this.runner.kill();
-    }, Math.min(graceMs, MAX_TIMER_MS));
+    }, delayMs);
     this.killTimer.unref();
   }
 
   graceUnit(graceMs: number): void {
-    if (this.killTimer !== undefined) return;
-    this.killAfter(graceMs);
-    this.unitGrace = this.killTimer !== undefined;
+    this.killAfter(graceMs, 'unit');
   }
 
   endUnitGrace(): void {
-    if (this.unitGrace) this.clearKillTimer();
+    if (this.killLimit === 'unit') this.clearKillTimer();
   }
 
   pairAttempts(key: string): PairAttempts {
@@ -274,7 +290,7 @@ class SchedulerWorker {
   }
 
   private clearKillTimer(): void {
-    this.unitGrace = false;
+    this.killLimit = undefined;
     if (this.killTimer === undefined) return;
     clearTimeout(this.killTimer);
     this.killTimer = undefined;
@@ -615,7 +631,7 @@ class Scheduler {
 
   private interruptWorker(worker: SchedulerWorker, skip: SkipInfo | undefined): void {
     this.cancelHolds('the run was interrupted', (_, holder) => holder === worker);
-    worker.runner.send({ type: 'interrupt', ...(skip === undefined ? {} : { skip }) });
+    worker.interrupt(skip, this.options.interruptedCleanupMs);
     if (worker.state === 'busy') {
       worker.graceUnit(this.options.interruptGraceMs);
       return;
@@ -1215,7 +1231,11 @@ class Scheduler {
     for (const worker of remaining) {
       if (worker.runner.alive) this.revokeReuse(worker);
     }
+    const onForce = (): void => this.broadcastForce();
+    this.options.forceSignal.addEventListener('abort', onForce, { once: true });
+    onForce();
     await Promise.all(remaining.map((worker) => worker.runner.exit));
+    this.options.forceSignal.removeEventListener('abort', onForce);
   }
 }
 
