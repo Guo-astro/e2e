@@ -73,6 +73,8 @@ interface RedirectHeaders {
   readonly browserAuthorization?: boolean;
 }
 
+type WorkerTarget = 'service_worker' | 'shared_worker';
+
 interface SessionState {
   readonly worker: boolean;
   readonly serviceWorker: boolean;
@@ -86,6 +88,7 @@ interface SessionState {
   pageUserAgent?: string;
   activeRoutes: number;
   intercepting: boolean;
+  fetchFixed?: boolean;
   bypassing: boolean;
   cacheDisabled: boolean;
   configuring?: Promise<void>;
@@ -610,7 +613,7 @@ export class CdpNetworkManager {
     };
   }
 
-  async attachSession(session: Session, type: 'page' | 'worker' | 'service_worker' = 'page'): Promise<void> {
+  async attachSession(session: Session, type: 'page' | 'worker' | WorkerTarget = 'page'): Promise<void> {
     if (this.sessions.has(session)) return;
     const state: SessionState = {
       worker: type === 'worker', serviceWorker: type === 'service_worker', requests: new Map(), paused: new Map(), redirects: new Map(), fetchIds: new Map(), authAttempts: new Set(),
@@ -762,10 +765,15 @@ export class CdpNetworkManager {
     state.registrationBlock = identifier;
   }
 
-  async attachServiceWorker(session: Session): Promise<void> {
+  async attachWorkerTarget(session: Session, type: WorkerTarget): Promise<void> {
     const enabled = Promise.all([session.send('Network.enable'), session.send('Runtime.enable')]);
-    await Promise.all([enabled, this.attachSession(session, 'service_worker')]);
+    await Promise.all([enabled, this.attachSession(session, type)]);
     session.on('Inspector.targetReloadedAfterCrash', () => void session.send('Runtime.runIfWaitingForDebugger').catch(() => undefined));
+    const state = this.sessions.get(session);
+    if (type === 'shared_worker' && state !== undefined) {
+      await state.configuring?.catch(() => undefined);
+      state.fetchFixed = true;
+    }
     await session.send('Runtime.runIfWaitingForDebugger');
   }
 
@@ -886,7 +894,7 @@ export class CdpNetworkManager {
       if (state.bypassing !== bypass) {
         changes.push(session.send('Network.setBypassServiceWorker', { bypass }).then(() => { state.bypassing = bypass; }));
       }
-      if (state.intercepting !== intercept) {
+      if (state.intercepting !== intercept && state.fetchFixed !== true) {
         const command = intercept ? session.send('Fetch.enable', { patterns: [{ urlPattern: '*' }], handleAuthRequests }) : session.send('Fetch.disable');
         changes.push(command.then(() => { state.intercepting = intercept; }));
       }
