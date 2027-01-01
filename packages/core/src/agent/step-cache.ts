@@ -36,6 +36,9 @@ export interface StepCacheHost extends Omit<ReplayHost, 'commitReplayedTool' | '
   latest?(): ObservedScreen | undefined;
 }
 
+const END_WAIT_RESERVE_MS = 250;
+const END_SCREEN_UNREAD = 'every recorded action ran, but no complete screen could be read to check the result';
+
 export interface StepCacheOptions {
   readonly assertionTimeout: number;
   readonly cache: AgentCacheContext;
@@ -46,6 +49,7 @@ export interface StepCacheOptions {
   readonly agent: CacheAgentIdentity;
   readonly redact: (text: string) => string;
   readonly maxActions: number;
+  readonly hasExplicitTimeout: boolean;
   readonly step: Readonly<TraceStep>;
 }
 
@@ -133,6 +137,7 @@ export class StepTraceSession {
   private seenInLastAction: SemanticScreen[] = [];
   private navigated = false;
   private edited = false;
+  private endScreenUnread = false;
 
   private correctingVerdict = false;
 
@@ -377,6 +382,9 @@ export class StepTraceSession {
       const hint = reason === 'no-entry' ? '. If a read-write run saved nothing, check its cache detail for an incomplete accessibility tree or missing checks' : '';
       throw new AgentError('REPLAY_MISSING', `${uncovered.what}, and ${STRICT_HANDS_OFF_NOTHING}; ${uncovered.fix ?? strict.recordAdvice}${hint}`);
     }
+    if (this.endScreenUnread) {
+      throw new AgentError('REPLAY_STALE', `${END_SCREEN_UNREAD}, and ${STRICT_HANDS_OFF_NOTHING}; check why the engine returned no complete screen in time, then rerun`);
+    }
     throw new AgentError(
       'REPLAY_STALE',
       `the recording of this step no longer replays (${reason}), and ${STRICT_HANDS_OFF_NOTHING}; ${this.edited ? 'review the edited YAML recording' : strict.advice}`,
@@ -570,7 +578,7 @@ export class StepTraceSession {
     const end = outcome.completed && start?.kind === 'semantic' ? await this.endStateMatches(destination, start, this.beforeAction ?? start) : undefined;
     if (outcome.completed && end?.matches === true) return this.selfFinalize(trace, outcome);
     const stopReason: HandOffReason = outcome.completed ? 'end-mismatch' : outcome.stopReason ?? 'action-failed';
-    const detail = stopDetail(outcome, stopReason, trace, end?.failure);
+    const detail = this.endScreenUnread ? END_SCREEN_UNREAD : stopDetail(outcome, stopReason, trace, end?.failure);
     if (!this.consumedReplay) {
       this.info = this.missed(stopReason, outcome.total, outcome.derived, detail);
       return undefined;
@@ -580,15 +588,18 @@ export class StepTraceSession {
   }
 
   private async endStateMatches(trace: Destination, start: SemanticScreen, last: SemanticScreen): Promise<EndStateCheck> {
+    this.endScreenUnread = true;
     if (!this.host.traceEligible) return { matches: false };
     const prior = [...last.nodes.values()];
     const opening = [...start.nodes.values()];
     const shown = this.takeShownToHook();
     if (shown && unexpectedAlert(trace.verify, prior, [...shown.nodes.values()])) {
+      this.endScreenUnread = false;
       return { matches: false, failure: 'unexpected-alert' };
     }
     let mismatch: string | undefined;
     const holds = (screen: SemanticScreen) => {
+      this.endScreenUnread = false;
       const after = [...screen.nodes.values()];
       if (unexpectedAlert(trace.verify, opening, after)) {
         mismatch = 'unexpected-alert';
@@ -611,8 +622,14 @@ export class StepTraceSession {
       return matched;
     };
     const settle = trace.verify.some(({ check }) => check === 'hidden' || check === 'count');
-    const matches = await verifyEndState(this.host, holds, this.options.assertionTimeout, settle, !!this.cache.strict);
+    const matches = await verifyEndState(this.host, holds, this.endWaitMs(), settle, !!this.cache.strict);
     return matches ? { matches } : { matches, ...(mismatch === undefined ? {} : { failure: mismatch }) };
+  }
+
+  private endWaitMs(): number {
+    if (!this.cache.strict || !this.options.hasExplicitTimeout) return this.options.assertionTimeout;
+    const remaining = this.host.remainingMs();
+    return remaining - Math.min(END_WAIT_RESERVE_MS, remaining / 2);
   }
 
   private selfFinalize(trace: ActionTrace, outcome: ReplayOutcome): StepVerdict {

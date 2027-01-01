@@ -108,6 +108,7 @@ function makeSession(cache: AgentCacheContext, host: StepCacheHost, overrides: P
     agent: { name: 'default', context: undefined },
     redact: (text) => text,
     maxActions: 25,
+    hasExplicitTimeout: false,
     step: { index: 1, firstCheck: 2, completionOrder: 1 },
     ...overrides,
   });
@@ -1524,6 +1525,110 @@ describe('settleStagedTraces and a re-recorded flow', () => {
 
 describe('cache.strict', () => {
   const strict = (context: AgentCacheContext): AgentCacheContext => ({ ...context, mode: 'read-only', strict: { advice: 're-record it', recordAdvice: 'record it' } });
+
+  const endHost = (stepTimeoutMs: number, endScreen: (sinceStartMs: number) => readonly SemanticNode[], readsMs: readonly number[] = []) => {
+    const start = Date.now();
+    let acted = false;
+    let endReads = 0;
+    const host: StepCacheHost = {
+      ...makeHost([]),
+      actions: { navigate: async () => { acted = true; } } as unknown as ExecutorActions,
+      remainingMs: () => start + stepTimeoutMs - Date.now(),
+      observe: async () => {
+        const readMs = acted ? readsMs[endReads++] ?? 0 : 0;
+        if (readMs > 0) await new Promise<void>((resolve) => { setTimeout(resolve, readMs); });
+        return {
+          kind: 'semantic',
+          nodes: nodeMap(acted ? endScreen(Date.now() - start) : []),
+          viewport: { width: 1280, height: 720 },
+          path: acted ? '/customers' : '/pricing',
+        };
+      },
+    };
+    return { host, start, endReads: () => endReads };
+  };
+  const savedEntry = () => entryContext({ endPath: '/customers', verify: [savedCheck] });
+
+  it('waits past the assertion timeout only for an explicit timeout in strict replay', async () => {
+    vi.useFakeTimers();
+    vi.setTimerTickMode('nextTimerAsync');
+    const ASSERTION_TIMEOUT_MS = 5_000;
+    const STEP_TIMEOUT_MS = 60_000;
+    const END_RESERVE_MS = 250;
+    const LATE_RESULT_MS = 22_000;
+
+    const implicit = endHost(STEP_TIMEOUT_MS, () => []);
+    await expect(makeSession(strict(savedEntry()), implicit.host).begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
+    expect(Date.now() - implicit.start).toBe(ASSERTION_TIMEOUT_MS);
+
+    const live = endHost(STEP_TIMEOUT_MS, () => []);
+    const liveSession = makeSession(savedEntry(), live.host, { hasExplicitTimeout: true });
+    expect(await liveSession.begin()).toBeUndefined();
+    expect(liveSession.replayedPrefix?.stopReason).toBe('end-mismatch');
+    expect(Date.now() - live.start).toBe(ASSERTION_TIMEOUT_MS);
+
+    const missing = endHost(STEP_TIMEOUT_MS, () => []);
+    await expect(makeSession(strict(savedEntry()), missing.host, { hasExplicitTimeout: true }).begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
+    expect(Date.now() - missing.start).toBe(STEP_TIMEOUT_MS - END_RESERVE_MS);
+
+    const late = endHost(STEP_TIMEOUT_MS, (elapsed) => (elapsed < LATE_RESULT_MS ? [] : [savedMarker]));
+    expect(await makeSession(strict(savedEntry()), late.host, { hasExplicitTimeout: true }).begin()).toMatchObject({ status: 'passed' });
+  });
+
+  it.each([
+    { name: 'the first end read stalls', readsMs: [20_000], shown: false, outcome: 'REPLAY_STALE' },
+    { name: 'a later end read stalls', readsMs: [0, 20_000], shown: false, outcome: 'REPLAY_STALE' },
+    { name: 'a matching read ends just before the timeout', readsMs: [9_500], shown: true, outcome: 'passed' },
+  ])('ends strict replay before an explicit timeout when $name', async ({ readsMs, shown, outcome }) => {
+    vi.useFakeTimers();
+    vi.setTimerTickMode('nextTimerAsync');
+    const STEP_TIMEOUT_MS = 10_000;
+    const { host, endReads } = endHost(STEP_TIMEOUT_MS, () => (shown ? [savedMarker] : []), readsMs);
+    const ended = makeSession(strict(savedEntry()), host, { hasExplicitTimeout: true }).begin()
+      .then((verdict) => verdict?.status, (cause: unknown) => (cause as { code?: string }).code);
+    const timedOut = new Promise<string>((resolve) => { setTimeout(() => { resolve('STEP_TIMEOUT'); }, STEP_TIMEOUT_MS); });
+    expect(await Promise.race([ended, timedOut])).toBe(outcome);
+    expect(endReads()).toBe(readsMs.length);
+  });
+
+  it('blames the unread end screen, not the recording, when no end read finishes in time', async () => {
+    vi.useFakeTimers();
+    vi.setTimerTickMode('nextTimerAsync');
+    const STEP_TIMEOUT_MS = 10_000;
+    const STALLED_READ_MS = 20_000;
+    const UNREAD = 'no complete screen could be read to check the result';
+    const failureOf = async (readsMs: readonly number[]) => {
+      const session = makeSession(strict(savedEntry()), endHost(STEP_TIMEOUT_MS, () => [], readsMs).host, { hasExplicitTimeout: true });
+      const cause = await session.begin().then(() => undefined, (error: unknown) => error as { code?: string; message: string });
+      return { code: cause?.code, message: cause?.message, detail: session.cacheInfo?.detail };
+    };
+
+    const unread = await failureOf([STALLED_READ_MS]);
+    expect(unread).toMatchObject({ code: 'REPLAY_STALE', message: expect.stringContaining(UNREAD), detail: expect.stringContaining(UNREAD) });
+    expect(unread.message).not.toContain('re-record');
+
+    const readOnce = await failureOf([0, STALLED_READ_MS]);
+    expect(readOnce).toMatchObject({ code: 'REPLAY_STALE', message: expect.stringContaining('re-record'), detail: expect.stringContaining('did not show') });
+  });
+
+  it('reads the end screen even with less than the reserve left, and stops at an alert that would disappear', async () => {
+    vi.useFakeTimers();
+    vi.setTimerTickMode('nextTimerAsync');
+    const tight = endHost(200, () => [savedMarker]);
+    expect(await makeSession(strict(savedEntry()), tight.host, { hasExplicitTimeout: true }).begin()).toMatchObject({ status: 'passed' });
+
+    const ALERT_FROM_MS = 1_000;
+    const ALERT_UNTIL_MS = 4_000;
+    const failed: SemanticNode = { ref: { id: 'failed', revision: '' }, role: 'alert', name: 'Payment failed' };
+    const alerting = endHost(60_000, (elapsed) => {
+      if (elapsed < ALERT_FROM_MS) return [];
+      return elapsed < ALERT_UNTIL_MS ? [failed] : [savedMarker];
+    });
+    const session = makeSession(strict(savedEntry()), alerting.host, { hasExplicitTimeout: true });
+    await expect(session.begin()).rejects.toMatchObject({ code: 'REPLAY_STALE' });
+    expect(session.cacheInfo?.detail).toContain('unexpected-alert');
+    expect(Date.now() - alerting.start).toBeLessThan(ALERT_UNTIL_MS);
+  });
 
   it('fails diverged, malformed, and wrong-context recordings with REPLAY_STALE and missed cacheInfo', async () => {
     const diverged = makeSession(strict(entryContext({ endPath: '/customers', verify: [savedCheck] })), makeHost(['/pricing', '/customers']));
