@@ -90,7 +90,7 @@ fn serve(mut stream: TcpStream, streams: bool, seen: &Sender<Value>, count: &mut
             continue;
         }
         assert_eq!(token, Some(TOKEN.into()));
-        if request["op"] == "tap_keys" && !streams {
+        if (request["op"] == "tap_keys" || request["op"] == "clear_field") && !streams {
             let refusal = json!({ "code": "UNSUPPORTED_CAPABILITY", "message": "no", "delivered": false });
             stream.write_all(&reply_frame(false, &refusal.to_string(), b"")).unwrap();
             continue;
@@ -2000,7 +2000,7 @@ fn a_password_that_stays_in_its_field_is_a_failure_and_nothing_is_typed_after_it
         Some("snapshot") => Answer::Json(screen("com.example.shop", vec![json!([2, 50, 4, 20, 100, 360, 40, "password", "", "\u{2022}\u{2022}"])])),
         _ => Answer::Json(Value::Null),
     });
-    let failure = runner.session().fill(&fill("new"), &call(300)).unwrap_err();
+    let failure = runner.session().fill(&fill("new"), &call(2000)).unwrap_err();
     assert!(failure.delivered && !failure.message.contains("new"));
     assert!(runner.requests().iter().all(|request| !request["text"].as_str().unwrap_or_default().contains("new")));
 }
@@ -2212,6 +2212,10 @@ fn keyboard_that(streams: bool, old: &str, then: Then) -> (Runner, Arc<Mutex<Str
                 return Answer::Json(json!(true));
             }
             "tap" => text.push_str(" and a tap on the app"),
+            "clear_field" => {
+                text.clear();
+                return Answer::Json(json!(true));
+            }
             "multi_tap" => selected = true,
             "type_text" => {
                 away = (then == Then::Returns).then_some(0);
@@ -2923,6 +2927,14 @@ struct Shown {
     /// It is 200 points wide from 180 across, in a scroller that ends at 220: its middle is beside the scroller, where
     /// four taps select nothing.
     cut_off: bool,
+    /// Its runner plays several taps as one event.
+    streams: bool,
+    /// Four taps with the delete key right behind them leave its text as it is.
+    slow: bool,
+    /// How many times its keyboard is somewhere else by the time that such an event comes, and 20 points higher then.
+    moves: u32,
+    /// The words of its placeholder, where they are not the usual ones.
+    hint: Option<&'static str>,
 }
 
 fn keyboard_and_field_at(old: &str, y: u32, as_a_page: bool) -> (Runner, Arc<Mutex<String>>) {
@@ -2934,15 +2946,16 @@ fn keyboard_and_field_at(old: &str, y: u32, as_a_page: bool) -> (Runner, Arc<Mut
 /// The next key replaces that. Four taps on the keyboard press a key four times. The runner's own keys type whatever
 /// they are, a backspace too.
 fn keyboard_and_field(old: &str, shown: Shown) -> (Runner, Arc<Mutex<String>>) {
-    let Shown { y, as_a_page, secure, caret, leaves, late, cut_off } = shown;
+    let Shown { y, as_a_page, secure, caret, leaves, late, cut_off, streams, slow, mut moves, hint: words } = shown;
     let content = Arc::new(Mutex::new(old.to_owned()));
     let shared = Arc::clone(&content);
     let (mut selected, mut focused) = (false, false);
     // Where the caret is when it is not at the end, and how many looks ago the runner typed while the keyboard is away.
     let (mut at, mut away): (Option<usize>, Option<usize>) = (None, None);
-    let runner = Runner::start(move |request, _| {
+    let mut row = 700;
+    let runner = Runner::with(streams, move |request, _| {
         let mut text = shared.lock().unwrap();
-        let key = |at: usize, label: &str, identifier: &str| json!([3, 20, 0, 40 * at, 700, 30, 40, identifier, label]);
+        let key = |at: usize, label: &str, identifier: &str| json!([3, 20, 0, 40 * at, row, 30, 40, identifier, label]);
         let keys = [key(0, "a", ""), key(1, "b", ""), key(5, "delete", "delete")];
         if request["op"] == "snapshot" {
             away = away.map(|looks| looks + 1).filter(|looks| *looks < 4);
@@ -2951,6 +2964,7 @@ fn keyboard_and_field(old: &str, shown: Shown) -> (Runner, Arc<Mutex<String>>) {
             }
         }
         let up = focused && away.is_none();
+        selected |= request["op"] == "clear_field";
         let mut press = |shown: &str, text: &mut String| {
             let place = at.unwrap_or(text.len()).min(text.len());
             if std::mem::take(&mut selected) {
@@ -2967,7 +2981,7 @@ fn keyboard_and_field(old: &str, shown: Shown) -> (Runner, Arc<Mutex<String>>) {
         };
         match request["op"].as_str().unwrap() {
             "snapshot" => {
-                let (kind, hint) = if secure { (50, "Password") } else { (49, "you@example.com") };
+                let (kind, hint) = if secure { (50, "Password") } else { (49, words.unwrap_or("you@example.com")) };
                 let shown = match (text.is_empty(), secure) {
                     (true, _) => hint.to_owned(),
                     (false, true) => "\u{2022}".repeat(text.chars().count()),
@@ -2994,6 +3008,18 @@ fn keyboard_and_field(old: &str, shown: Shown) -> (Runner, Arc<Mutex<String>>) {
             "tap" => {
                 at = at.or(caret.filter(|_| !focused));
                 focused = true;
+            }
+            "clear_field" => {
+                let (field, key) = (request["y"].as_f64().unwrap(), &request["key"]);
+                assert!(up && field < 500.0 && key["label"] == "delete" && key["identifier"] == "delete", "{request}");
+                if moves > 0 {
+                    (moves, row) = (moves - 1, row - 20);
+                    return Answer::Json(json!(false));
+                }
+                if !slow {
+                    press("delete", &mut text);
+                }
+                return Answer::Json(json!(true));
             }
             "multi_tap" if up && request["y"].as_f64().unwrap() >= 500.0 => text.push_str("bbbb"),
             "multi_tap" if cut_off && !(180.0..220.0).contains(&request["x"].as_f64().unwrap()) => {}
@@ -3038,6 +3064,210 @@ fn four_taps_that_select_old_text_never_land_on_the_keyboard() {
     runner.session().fill(&fill_at(490.0), &call(20_000)).unwrap();
     assert_eq!(*content.lock().unwrap(), "b");
     assert_eq!(touches(&runner), ["tap 490.0", "multi_tap 490.0", "tap_key 720.0", "tap_key 720.0"]);
+}
+
+#[test]
+fn old_text_above_the_keyboard_is_selected_and_erased_as_one_event_that_marks_no_finger_on_a_secret() {
+    let shown = Shown { y: 100, streams: true, ..Shown::default() };
+    for (secure, sensitive, marks) in [(false, false, true), (false, true, false), (true, false, false), (true, true, false)] {
+        for text in ["b", ""] {
+            // The tap that gives the field the focus puts the caret inside its text, which the backspaces would leave some of.
+            let (runner, content) = keyboard_and_field("old password", Shown { secure, caret: Some(3), ..shown });
+            let of = FillParams { point: Point { x: 200.0, y: 120.0 }, sensitive, ..fill(text) };
+            runner.session().fill(&of, &call(20_000)).unwrap();
+            assert_eq!(*content.lock().unwrap(), text);
+            let sent: Vec<Value> = runner.requests().into_iter().filter(|request| request["op"] != "snapshot" && request["op"] != "screenshot").collect();
+            let ops: Vec<&str> = sent.iter().map(|request| request["op"].as_str().unwrap()).collect();
+            assert_eq!(ops, [&["tap", "clear_field"][..], if text.is_empty() { &[] } else { &["tap_key"] }].concat(), "{secure} {sensitive}");
+            assert_eq!(sent[1]["sensitive"], json!(!marks), "{secure} {sensitive}");
+        }
+    }
+    // A field that shows its placeholder may hold those words, and looks the same once they are gone, so it stays off the one-event stream.
+    let (runner, content) = keyboard_and_field("you@example.com", shown);
+    runner.session().fill(&FillParams { point: Point { x: 200.0, y: 120.0 }, ..fill("") }, &call(20_000)).unwrap();
+    assert_eq!(
+        (content.lock().unwrap().as_str(), touches(&runner)),
+        ("", vec!["tap 120.0".to_owned(), "multi_tap 120.0".to_owned(), "tap_key 720.0".to_owned()])
+    );
+}
+
+#[test]
+fn old_text_that_one_event_cannot_erase_goes_the_slower_way() {
+    let at = |y: u32, secure: bool| Shown { y, secure, streams: true, ..Shown::default() };
+    let cleared = |old: &str, shown: Shown| {
+        let (runner, content) = keyboard_and_field(old, shown);
+        let of = FillParams { point: Point { x: 200.0, y: f64::from(shown.y) + 20.0 }, sensitive: shown.secure, ..fill("") };
+        let mut session = runner.session();
+        session.fill(&of, &call(20_000)).unwrap();
+        assert_eq!(*content.lock().unwrap(), "", "{old:?}");
+        let sent = runner.requests().into_iter().filter(|request| !matches!(request["op"].as_str(), Some("snapshot" | "screenshot" | "tap")));
+        sent.map(|request| request["op"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    for secure in [false, true] {
+        // A field under its keyboard has no point for the taps.
+        assert_eq!(cleared("hello world", at(620, secure)), ["type_text"; 2]);
+        // Text that stayed gets the runner's backspaces, and no second event.
+        assert_eq!(cleared("hello world", Shown { slow: true, ..at(100, secure) }), ["clear_field", "type_text", "type_text"]);
+    }
+    // Four taps select one paragraph of several.
+    assert!(!cleared("hello\nworld", at(100, false)).contains(&"clear_field".to_owned()));
+    // A keyboard that has moved is read again, and the key is tapped where it is then.
+    assert_eq!(cleared("hello world", Shown { moves: 1, ..at(100, false) }), ["clear_field", "multi_tap", "tap_key"]);
+    assert_eq!(cleared("hello world", Shown { moves: 1, ..at(100, true) }), ["clear_field", "type_text", "type_text"]);
+    assert_eq!(cleared("you@example.com", Shown { moves: 1, ..at(100, false) }), ["multi_tap", "tap_key"]);
+    // A runner that plays no such event sent nothing of it.
+    assert_eq!(cleared("hello world", Shown { streams: false, ..at(100, false) }), ["multi_tap", "tap_key"]);
+}
+
+#[test]
+fn taps_that_erase_a_text_go_out_once_and_only_in_the_time_that_the_call_has_for_them() {
+    let holding = |secure: bool, cancels: Option<CancelToken>| {
+        Runner::with(true, move |request, _| match request["op"].as_str().unwrap() {
+            "snapshot" => {
+                let (kind, text) = if secure { (50, "\u{2022}".repeat(12)) } else { (49, "hello world!".to_owned()) };
+                let rows = vec![
+                    json!([2, kind, 4, 20, 100, 360, 40, "email", "", text]),
+                    json!([1, 19, 0, 0, 500, 400, 300, "", ""]),
+                    json!([3, 20, 0, 200, 600, 30, 40, "delete", "delete"]),
+                ];
+                Answer::Json(screen("com.example.shop", rows))
+            }
+            "clear_field" => match &cancels {
+                Some(token) => {
+                    token.cancel();
+                    Answer::Json(json!(true))
+                }
+                None => Answer::Refuse("ENGINE_FAILURE", true),
+            },
+            "screenshot" => Answer::Bytes(include_bytes!("../frames/half.jpg").to_vec()),
+            _ => Answer::Json(Value::Null),
+        })
+    };
+    let inputs = |runner: &Runner| runner.ops().into_iter().filter(|op| op != "snapshot" && op != "screenshot").collect::<Vec<_>>();
+    for secure in [false, true] {
+        // testmanagerd refused the event, and some of its taps may have landed.
+        let runner = holding(secure, None);
+        let failure = runner.session().fill(&fill(""), &call(20_000)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered, inputs(&runner)), (DriverErrorCode::EngineFailure, true, vec!["clear_field".to_owned()]));
+
+        let token = CancelToken::default();
+        let runner = holding(secure, Some(token.clone()));
+        let failure = runner.session().fill(&fill(""), &Call::new("clear", Duration::from_secs(20), token)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered, inputs(&runner)), (DriverErrorCode::Cancelled, true, vec!["clear_field".to_owned()]));
+
+        // Five taps would play on after the end of this call.
+        let runner = holding(secure, None);
+        let mut session = runner.session();
+        session.snapshot(&SnapshotParams { interactive_only: false, for_screenshot: None }, &call(5000)).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let failure = session.fill(&fill(""), &call(800)).unwrap_err();
+        assert_eq!((failure.code, failure.delivered, inputs(&runner)), (DriverErrorCode::ElementNotActionable, false, vec![]), "{}", failure.message);
+        assert_eq!(failure.hint.as_deref(), Some("raise the timeout"));
+    }
+}
+
+#[test]
+fn a_text_goes_to_its_own_field_when_the_focus_moves_after_the_field_held_still() {
+    // The app hands the focus to another field while the engine asks what lies over the one to fill. That one had it
+    // until then, or nothing did, and then it gets it a few looks after the tap.
+    for had in [Some(0), None] {
+        let values = Arc::new(Mutex::new([String::new(), String::new()]));
+        let shared = Arc::clone(&values);
+        let (mut focused, mut asked, mut tapped) = (had, false, None);
+        let runner = Runner::start(move |request, _| {
+            let mut values = shared.lock().unwrap();
+            match request["op"].as_str().unwrap() {
+                "snapshot" => {
+                    tapped = tapped.map(|looks: u32| looks + 1);
+                    if tapped == Some(6) {
+                        focused = Some(0);
+                    }
+                    let row =
+                        |at: usize, name: &str| json!([2, 49, if focused == Some(at) { 4 } else { 0 }, 20, 100 + 100 * at, 360, 40, name, "", values[at]]);
+                    return Answer::Json(screen("com.example.shop", vec![row(0, "email"), row(1, "name"), json!([1, 19, 0, 0, 500, 400, 300, "", ""])]));
+                }
+                "elements_at" if !std::mem::replace(&mut asked, true) => focused = Some(1),
+                "tap" => tapped = tapped.or(Some(0)),
+                "type_text" => values[focused.unwrap()].push_str(request["text"].as_str().unwrap()),
+                "screenshot" => return Answer::Bytes(include_bytes!("../frames/half.jpg").to_vec()),
+                _ => {}
+            }
+            Answer::Json(Value::Null)
+        });
+        let email = target("TextField", "email", Rect { x: 20.0, y: 100.0, width: 360.0, height: 40.0 });
+        runner.session().fill(&FillParams { target: Some(email), ..fill("Ada") }, &call(10_000)).unwrap();
+        assert_eq!(*values.lock().unwrap(), ["Ada", ""], "the focus was on {had:?}");
+    }
+}
+
+#[test]
+fn backspaces_for_a_password_go_out_only_while_its_field_has_the_focus() {
+    // The app hands the focus on while the keyboard is waited for, or as the taps that would erase the text are refused.
+    for (streams, moves_at) in [(false, "screenshot"), (true, "clear_field")] {
+        let mut moved = false;
+        let runner = Runner::with(streams, move |request, _| {
+            moved |= request["op"] == moves_at;
+            match request["op"].as_str().unwrap() {
+                "snapshot" => {
+                    let focus = |on: bool| if on { 4 } else { 0 };
+                    let rows = vec![
+                        json!([2, 50, focus(!moved), 20, 100, 360, 40, "password", "", "\u{2022}".repeat(8), "Password"]),
+                        json!([2, 49, focus(moved), 20, 160, 360, 40, "name", "", "Ada Lovelace", "Name"]),
+                        json!([1, 19, 0, 0, 500, 400, 300, "", ""]),
+                        json!([3, 20, 0, 200, 700, 30, 40, "delete", "delete"]),
+                    ];
+                    Answer::Json(screen("com.example.shop", rows))
+                }
+                "clear_field" => Answer::Json(json!(false)),
+                "screenshot" => Answer::Bytes(include_bytes!("../frames/half.jpg").to_vec()),
+                _ => Answer::Json(Value::Null),
+            }
+        });
+        let failure = runner.session().fill(&FillParams { sensitive: true, ..fill("new") }, &call(20_000)).unwrap_err();
+        assert!(failure.message.contains("lost the focus") && !failure.delivered, "{moves_at}: {}", failure.message);
+        assert!(!runner.ops().contains(&"type_text".to_owned()), "{moves_at}");
+    }
+}
+
+#[test]
+fn words_of_the_placeholder_are_erased_whole_when_they_are_of_several_paragraphs() {
+    const HINT: &str = "Dear team,\nthank you\nAda";
+    for old in [HINT, ""] {
+        let (runner, content) = keyboard_and_field(old, Shown { y: 100, streams: true, hint: Some(HINT), ..Shown::default() });
+        runner.session().fill(&FillParams { point: Point { x: 200.0, y: 120.0 }, ..fill("") }, &call(20_000)).unwrap();
+        assert_eq!(*content.lock().unwrap(), "");
+        // One event erases one paragraph, and a field that may be empty gets no backspaces.
+        let first = touches(&runner).into_iter().take(3).collect::<Vec<_>>();
+        assert_eq!(first, ["tap 120.0", "multi_tap 120.0", "tap_key 720.0"], "{old:?}");
+    }
+}
+
+#[test]
+fn taps_that_erase_a_field_are_unmarked_while_a_password_field_has_the_focus() {
+    // A field inside of one that hides its text, and both have the focus.
+    let mut cleared = false;
+    let runner = Runner::with(true, move |request, _| match request["op"].as_str().unwrap() {
+        "snapshot" => {
+            let value = if cleared { "" } else { "hunter2" };
+            let rows = vec![
+                json!([2, 50, 4, 20, 100, 360, 40, "password", "", ""]),
+                json!([3, 49, 4, 20, 100, 360, 40, "inner", "", value, "Password"]),
+                json!([1, 19, 0, 0, 500, 400, 300, "", ""]),
+                json!([3, 20, 0, 200, 700, 30, 40, "delete", "delete"]),
+            ];
+            Answer::Json(screen("com.example.shop", rows))
+        }
+        "clear_field" => {
+            cleared = true;
+            Answer::Json(json!(true))
+        }
+        "screenshot" => Answer::Bytes(include_bytes!("../frames/half.jpg").to_vec()),
+        _ => Answer::Json(Value::Null),
+    });
+    runner.session().fill(&fill(""), &call(20_000)).unwrap();
+    let marks: Vec<Value> =
+        runner.requests().into_iter().filter(|request| request["op"] == "clear_field").map(|request| request["sensitive"].clone()).collect();
+    assert_eq!(marks, [json!(true)]);
 }
 
 #[test]
