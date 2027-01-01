@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -39,6 +39,12 @@ function childEnv(command: SpawnedCommand, source: NodeJS.ProcessEnv): Record<st
 }
 
 const live = new Set<ChildProcess>();
+const TASKKILL = path.win32.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+const TASKKILL_OPTIONS = { windowsHide: true, timeout: 4_000 } as const;
+
+function taskkillArgs(pid: number): string[] {
+  return ['/PID', String(pid), '/T', '/F'];
+}
 
 function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid;
@@ -62,7 +68,21 @@ function processGroupRunning(child: ChildProcess): boolean {
 }
 
 export function killManagedProcessGroups(): void {
-  for (const child of live) signalProcessGroup(child, 'SIGKILL');
+  const deadline = performance.now() + TASKKILL_OPTIONS.timeout;
+  for (const child of live) {
+    if (process.platform === 'win32') {
+      if (child.pid === undefined || !processGroupRunning(child)) continue;
+      const timeout = Math.floor(deadline - performance.now());
+      if (timeout > 0 && spawnSync(TASKKILL, taskkillArgs(child.pid), { ...TASKKILL_OPTIONS, timeout, stdio: 'ignore' }).status === 0) continue;
+      signalProcessGroup(child, 'SIGKILL');
+      try {
+        fs.writeSync(2, 'e2e: [warning] Could not stop a Windows process tree. Child processes may still be running.\n');
+      } catch {
+      }
+      continue;
+    }
+    signalProcessGroup(child, 'SIGKILL');
+  }
 }
 
 const stopping = new Set<Promise<void>>();
@@ -306,16 +326,32 @@ export class ManagedProcess {
   }
 
   private async terminate(child: ChildProcess, force?: AbortSignal): Promise<void> {
-    if (child.pid === undefined) {
+    const pid = child.pid;
+    if (pid === undefined) {
+      live.delete(child);
+      return;
+    }
+
+    const exited = child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    if (process.platform === 'win32') {
+      if (processGroupRunning(child)) {
+        const error = await new Promise<Error | null>((resolve) => {
+          execFile(TASKKILL, taskkillArgs(pid), TASKKILL_OPTIONS, resolve);
+        });
+        if (error !== null) {
+          signalProcessGroup(child, 'SIGKILL');
+          this.hooks.notice?.(`${this.label} could not stop its Windows process tree. Child processes may still be running.`, 'warning');
+        }
+      }
+      await exited;
       live.delete(child);
       return;
     }
 
     const shutdownTimeout = this.command.shutdownTimeout ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
     signalProcessGroup(child, 'SIGTERM');
-    const exited = child.exitCode !== null || child.signalCode !== null
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => child.once('exit', () => resolve()));
     const timer = new AbortController();
     const timedOut = sleep(shutdownTimeout, timer.signal).then(
       () => 'timeout' as const,

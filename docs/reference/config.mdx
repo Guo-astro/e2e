@@ -1954,9 +1954,10 @@ export default defineConfig({
   process. Start it with matching values and fixed service ports.
 - `args` and `env` share one `startupTimeout` budget, and readiness polling
   gets its own.
-- The runner stops the process group after the engines stop.
-  `shutdownTimeout` is the grace period before it is force-killed. A second
-  Ctrl+C kills it at once.
+- After the engines stop, Windows cleanup force-stops the running server
+  launcher and its children. On other platforms, `shutdownTimeout` is the
+  grace period before the process group is force-killed. A second Ctrl+C
+  skips that grace period.
 - In `e2e run`, if a server exits after startup (even with code 0), unfinished
   targets that depend on it fail with `APP_UNREACHABLE` and skip their queued
   tests. In `e2e mcp` and `e2e session`, the exit logs a warning and the next
