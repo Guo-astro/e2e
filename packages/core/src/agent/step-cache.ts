@@ -3,7 +3,7 @@ import type { AgentCacheContext, ClaimedKey, TraceStep } from '../cache/context.
 import { decideTraceReplay, opensWithNavigate, type TraceReplayMissReason } from '../cache/decide.ts';
 import { sameRoute } from '../cache/route.ts';
 import { keyContextChanges, type CacheAgentIdentity } from '../cache/identity.ts';
-import { recordedProvenance, TraceRecorder, type CompletedToolCall } from '../cache/recorder.ts';
+import { recordedProvenance, recordedSummary, TraceRecorder, type CompletedToolCall } from '../cache/recorder.ts';
 import { expandTrace, templateParams, templateText, templateTrace, type ParamTemplate } from '../cache/template.ts';
 import { holdsSecret } from '../cache/tool-call.ts';
 import { type ActionTrace, type DerivedReason, type RecordedAction, type RecordedModel, type TraceEntry, type TraceTargetDescriptor } from '../cache/trace.ts';
@@ -99,6 +99,14 @@ const TOOL_STOPS: Readonly<Record<NonNullable<ReplayOutcome['toolStop']>['kind']
   uncacheable: {
     what: (tool) => `the read-only tool ${tool} no longer replays: what it returns holds a secret or cannot be cached (gap)`,
     fix: 'make the tool return JSON that holds no secret, or leave this test out of the strict run',
+  },
+  gap: {
+    what: (tool) => `the recording of this step stops at the tool ${tool}, which a replay does not run (gap)`,
+    fix: 'make the tool replayable (see https://e2e.com/docs/tools#cached-runs) and record the step again, or leave this test out of the strict run',
+  },
+  derived: {
+    what: (tool) => `the recording of this step stops at the tool ${tool}, whose input held a value that is not in the instruction or params (gap)`,
+    fix: 'pass that value in the instruction or params and record the step again, or leave this test out of the strict run',
   },
 };
 
@@ -640,7 +648,10 @@ export class StepTraceSession {
       totalActions: outcome.total,
       entry: this.keyHash,
     };
-    return { status: 'passed', summary: replaySummary(outcome.executed, this.reusableSummary(trace.summary)) };
+    return {
+      status: 'passed',
+      summary: replaySummary(outcome.executed, recordedSummary({ actions: trace.actions, summary: this.reusableSummary(trace.summary) })),
+    };
   }
 
   private reusableSummary(summary: string | undefined): string {
