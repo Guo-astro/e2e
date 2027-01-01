@@ -79,10 +79,10 @@ describe('the part of the page captured', () => {
 
     const whole = inspectFile(await screen.screenshot({ fullPage: true }));
 
-    expect([whole.width, whole.height]).toEqual([size.page * 2, 8000]);
+    expect([whole.width, whole.height]).toEqual([size.viewport * 2, 8000]);
     expect(whole.at(10, 20)).toEqual([255, 0, 0]);
     expect(whole.at(10, 7980)).toEqual([0, 128, 0]);
-    expect(await screen.evaluate(() => scrollY)).toBe(2500);
+    expect(await screen.evaluate(() => [scrollY, document.documentElement.clientWidth])).toEqual([2500, size.page]);
   });
 
   it('shows the agent the part of a right-to-left page that overflows to the left that a scrolled, zoomed window shows, one image pixel per CSS pixel, on a dense display', async () => {
@@ -199,6 +199,19 @@ describe('whole-page screenshots', () => {
     expect(image.at(150, 120)).toEqual([255, 0, 0]);
     expect(image.at(150, 1060)).toEqual([255, 0, 0]);
     expect(await context.screen.evaluate(() => scrollY)).toBe(500);
+  });
+
+  it('leaves a smooth-scrolling page with both scrollbars where it was scrolled after a whole-page screenshot', async () => {
+    await using context = await pageApp('<html style="scroll-behavior:smooth"><body style="margin:0;width:1600px;height:2000px"></body></html>', { width: 300, height: 200, scale: 1 });
+    await context.app.open();
+    const end = await context.screen.evaluate(() => {
+      scrollTo({ left: document.documentElement.scrollWidth, top: document.documentElement.scrollHeight, behavior: 'instant' });
+      return [scrollX, scrollY];
+    });
+
+    await context.screen.screenshot({ fullPage: true });
+
+    expect(await context.screen.evaluate(() => [scrollX, scrollY])).toEqual(end);
   });
 
   it('captures the whole page and a clip of it at the window\'s zoom', async () => {
