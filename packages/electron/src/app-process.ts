@@ -49,6 +49,8 @@ const ANSWER_MS = 500;
 
 const QUIT_POLL_MS = 100;
 
+const UNLOAD_MS = 1_000;
+
 const QUIT_SETTLE_MS = 3_000;
 
 const EXIT_WAIT_MS = 2_000;
@@ -539,19 +541,36 @@ export class AppProcess {
   async closeWindow(page: PageTarget): Promise<void> {
     const app = this.app;
     if (app === undefined) throw this.notRunning();
-    const gone = page.isClosed() ? Promise.resolve() : page.next('close');
     const main = await answerWithin(app.main, ANSWER_MS);
     const guest = page.isGuest();
     const closed = await main
-      ?.evaluate(async ({ webContents }, { targetId, webview }) => {
+      ?.evaluate(async ({ BrowserWindow, webContents }, { targetId, webview, unloadMs }): Promise<boolean | 'kept'> => {
         const contents = webContents.fromDevToolsTargetId(targetId);
         if (contents === undefined || contents.isDestroyed()) return webview;
+        const window = BrowserWindow.fromWebContents(contents);
+        if (window !== null && window.webContents === contents && window.isClosable()) {
+          let prevented = (): boolean => false;
+          window.prependOnceListener('close', (event: { readonly defaultPrevented: boolean }) => {
+            prevented = () => event.defaultPrevented;
+          });
+          window.close();
+          if (prevented() && !window.isDestroyed()) return 'kept';
+          if (contents.isDestroyed()) return true;
+          contents.removeAllListeners('will-prevent-unload');
+          contents.on('will-prevent-unload', (unload) => unload.preventDefault());
+          setTimeout(() => {
+            if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+          }, unloadMs).unref();
+          return true;
+        }
         const destroyed = new Promise<void>((resolve) => contents.once('destroyed', () => resolve()));
         contents.close({ waitForBeforeUnload: false });
         if (webview) await destroyed;
         return true;
-      }, { targetId: page.targetId, webview: guest })
+      }, { targetId: page.targetId, webview: guest, unloadMs: UNLOAD_MS })
       .catch(() => false);
+    if (closed === 'kept') return;
+    const gone = page.isClosed() ? Promise.resolve() : page.next('close');
     if (closed !== true) await app.process.browser.root.send('Target.closeTarget', { targetId: page.targetId });
     else if (guest) page.emit('close');
     await gone;
