@@ -1098,6 +1098,109 @@ describe('deterministic actions', () => {
     }
   });
 
+  it('keeps repeat swipes going straight on when Android recycles rows inside a stationary scroller, while still waiting on taps, pagers, and moved scrollers', async () => {
+    const header: NodeFixture = { depth: 1, role: 'android.widget.TextView', label: 'Settings', viewId: 10, windowId: 'app', rect: { x: 0, y: 0, width: 390, height: 80 } };
+    const smallList: Rect = { x: 0, y: 100, width: 300, height: 300 };
+    const list = (scrollerId: number, rowStart: number, role = 'androidx.recyclerview.widget.RecyclerView', rect: Rect = smallList) => {
+      const rows: NodeFixture[] = [0, 1, 2, 3, 4].map((i) => ({
+        depth: 2,
+        role: 'android.widget.TextView',
+        label: `Row ${rowStart + i}`,
+        viewId: rowStart + i,
+        windowId: 'app',
+        rect: { x: 0, y: rect.y + i * 50, width: rect.width, height: 40 },
+      }));
+      return settingsWith(
+        header,
+        { depth: 1, role, viewId: scrollerId, windowId: 'app', scrollable: true, rect },
+        ...rows,
+      );
+    };
+    const h = harness({ platform: 'android', transition: 1_500 });
+    let page = list(20, 100);
+    h.fake.respond('snapshot', () => page);
+    h.fake.respond('settle', () => ({ settled: true, waitedMs: 0, frames: 0 }));
+    await openHandle(h);
+    await sleep(1_600);
+
+    const first = await scrollers.screen(h);
+    await h.handle.perform!(first.ref, STEP, test());
+    page = list(20, 200);
+    const second = await scrollers.screen(h);
+    const beforeCont = h.fake.calls.length;
+    await h.handle.perform!(second.ref, { ...STEP, continuation: true }, test());
+    expect(h.fake.methods(beforeCont)).toEqual(['swipe']);
+
+    page = list(20, 300, 'androidx.recyclerview.widget.RecyclerView', { ...smallList, y: 140 });
+    const moved = await scrollers.screen(h);
+    const beforeMoved = h.fake.calls.length;
+    await h.handle.perform!(moved.ref, { ...STEP, continuation: true }, test());
+    expect(h.fake.methods(beforeMoved)).toEqual(['settle', 'snapshot', 'swipe']);
+
+    const pager2 = (rowStart: number) => {
+      const rows: NodeFixture[] = [0, 1, 2, 3, 4].map((i) => ({
+        depth: 3,
+        role: 'android.widget.TextView',
+        label: `Page ${rowStart + i}`,
+        viewId: rowStart + i,
+        windowId: 'app',
+        rect: { x: 0, y: smallList.y + i * 50, width: smallList.width, height: 40 },
+      }));
+      return settingsWith(
+        header,
+        { depth: 1, role: 'androidx.viewpager.widget.ViewPager', viewId: 30, windowId: 'app', scrollable: true, rect: smallList },
+        { depth: 2, role: 'androidx.recyclerview.widget.RecyclerView', viewId: 31, windowId: 'app', scrollable: true, rect: smallList },
+        ...rows,
+      );
+    };
+    page = pager2(400);
+    await sleep(1_600);
+    await h.handle.perform!((await scrollers.screen(h)).ref, STEP, test());
+    page = pager2(500);
+    const pager = await scrollers.screen(h);
+    const beforePager = h.fake.calls.length;
+    await h.handle.perform!(pager.ref, { ...STEP, continuation: true }, test());
+    expect(h.fake.methods(beforePager)).toEqual(['settle', 'snapshot', 'swipe']);
+
+    const withSheet = (sheetRect: Rect) =>
+      settingsWith(
+        header,
+        { depth: 1, role: 'androidx.recyclerview.widget.RecyclerView', viewId: 20, windowId: 'app', scrollable: true, rect: LIST },
+        { depth: 2, role: 'android.view.ViewGroup', viewId: 50, windowId: 'app', rect: sheetRect },
+      );
+    page = withSheet({ x: 0, y: 700, width: 390, height: 100 });
+    await sleep(1_600);
+    await h.handle.perform!((await scrollers.screen(h)).ref, STEP, test());
+    page = withSheet({ x: 0, y: 250, width: 390, height: 500 });
+    const growing = await scrollers.screen(h);
+    const beforeGrowing = h.fake.calls.length;
+    await h.handle.perform!(growing.ref, { ...STEP, continuation: true }, test());
+    expect(h.fake.methods(beforeGrowing)).toEqual(['settle', 'snapshot', 'swipe']);
+
+    const tabPage = (rowStart: number, buttonLabel: string, shiftY = 0) =>
+      settingsWith(
+        header,
+        { depth: 1, role: 'androidx.recyclerview.widget.RecyclerView', viewId: 20, windowId: 'app', scrollable: true, rect: smallList },
+        ...[0, 1, 2, 3, 4].map((i): NodeFixture => ({
+          depth: 2,
+          role: 'android.widget.Button',
+          label: `${buttonLabel} ${i}`,
+          viewId: rowStart + i,
+          windowId: 'app',
+          rect: { x: 0, y: smallList.y + shiftY + i * 50, width: smallList.width, height: 40 },
+        })),
+      );
+    page = tabPage(600, 'Old');
+    await sleep(1_600);
+    const tapTarget = await observed(h, 'Settings');
+    await h.handle.perform!(tapTarget.ref, { kind: 'tap' }, test());
+    page = tabPage(700, 'New', 20);
+    await sleep(150);
+    const tappedAt = Date.now();
+    await h.handle.perform!((await observed(h, 'New 0')).ref, { kind: 'tap' }, test());
+    expect(Date.now() - tappedAt).toBeGreaterThanOrEqual(300);
+  });
+
   it.each([
     ['', []],
     [' read while it still came in itself', ['earlier']],
