@@ -68,6 +68,7 @@ const CONTROLLER_HOLDER = 'UIViewControllerWrapperView';
 export interface Stage {
   readonly controllers: string;
   readonly windows: string;
+  readonly modals: string;
   readonly presented: boolean;
   readonly changing: boolean;
   readonly views?: ReadonlyMap<number, Rect>;
@@ -91,7 +92,8 @@ const PLAIN_VIEW_ROLES: ReadonlySet<string | undefined> = new Set(['other', 'gro
 export function stageChange(before: Stage | undefined, now: Stage | undefined, viewport: ViewportSize, afterGesture = false): StageChange {
   if (before === undefined || now === undefined || before.windows !== now.windows) return 'unknown';
   if (before.views !== undefined && now.views !== undefined) return keepsViews(before, before.views, now, now.views, viewport, afterGesture) ? 'nothing' : 'unknown';
-  return now.presented || now.controllers !== before.controllers ? 'screen' : 'nothing';
+  const modalChanged = afterGesture ? now.modals !== before.modals : now.presented;
+  return modalChanged || now.controllers !== before.controllers ? 'screen' : 'nothing';
 }
 
 function insideStationary(view: number, inScrollers: ReadonlyMap<number, number> | undefined, stationary: ReadonlySet<number>): boolean {
@@ -178,6 +180,7 @@ function androidStage({ nodes, keyboard }: RawSnapshot): Stage | undefined {
   return {
     controllers: '',
     windows: [keyboard.state, ...windows].join(' '),
+    modals: '',
     presented: false,
     changing: false,
     views,
@@ -193,33 +196,41 @@ function stageOf(raw: RawSnapshot): Stage | undefined {
 function iosStage({ nodes }: RawSnapshot): Stage | undefined {
   const controllers: string[] = [];
   const windows: string[] = [];
-  const open: { readonly depth: number; readonly holdsControllers: boolean; children: number }[] = [];
+  const open: { readonly depth: number; readonly holdsControllers: boolean; readonly modalAt?: number; children: number }[] = [];
+  const modals: string[] = [];
+  const finishOpen = (minDepth: number): void => {
+    while ((open.at(-1)?.depth ?? -1) >= minDepth) {
+      const closed = open.pop();
+      if (closed?.modalAt !== undefined && closed.children === 0) modals[closed.modalAt] += '\u0000empty';
+    }
+  };
   let identified = false;
-  let presented = false;
   let changing = false;
-  for (const { depth, role, subrole, windowId, behind } of nodes) {
+  for (const { depth, role, subrole, label, identifier, windowId, behind } of nodes) {
     if (behind === true) break;
-    while ((open.at(-1)?.depth ?? -1) >= depth) open.pop();
+    finishOpen(depth);
     const parent = open.at(-1);
     const isFirst = (parent?.children ?? 0) === 0;
     if (parent !== undefined) parent.children += 1;
     identified ||= windowId !== undefined;
-    presented ||= DIALOGS.has(role);
+    let modalAt: number | undefined;
+    if (DIALOGS.has(role)) modals.push([role, identifier ?? '', label ?? ''].join('\u0000'));
     if (windowId !== undefined && parent?.holdsControllers === true) {
       controllers.push(windowId);
       changing ||= !isFirst;
     } else if (role === 'Alert') {
-      presented = true;
+      modals.push([role, identifier ?? '', label ?? ''].join('\u0000'));
     } else if (role === 'Window' && !KEYBOARD_WINDOWS.has(subrole)) {
       windows.push(role);
-      presented ||= windows.length > 1;
+      if (windows.length > 1) modalAt = modals.push(role) - 1;
     } else if (windowId !== undefined) {
       if (isFirst) windows.push(windowId);
-      else presented = true;
+      else modalAt = modals.push(windowId) - 1;
     }
-    open.push({ depth, holdsControllers: subrole === CONTROLLER_HOLDER, children: 0 });
+    open.push({ depth, holdsControllers: subrole === CONTROLLER_HOLDER, ...(modalAt !== undefined ? { modalAt } : {}), children: 0 });
   }
-  return identified ? { controllers: controllers.join(' '), windows: windows.join(' '), presented, changing } : undefined;
+  finishOpen(0);
+  return identified ? { controllers: controllers.join(' '), windows: windows.join(' '), modals: modals.join('\n'), presented: modals.length > 0, changing } : undefined;
 }
 
 const footprints = new WeakMap<readonly ProjectedNode[], ReadonlyMap<string, string>>();
